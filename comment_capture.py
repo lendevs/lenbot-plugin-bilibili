@@ -4,7 +4,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Protocol, Sequence
 
-from .gateway import BilibiliGateway, BilibiliNotification
+from .gateway import BilibiliForwardedContent, BilibiliGateway, BilibiliNotification
 from .comment_journal import (
     COMMENT_NOTIFICATION_MAX_AGE_SECONDS,
     CommentJournal,
@@ -228,6 +228,21 @@ class CommentCaptureCoordinator:
         resource_text = (
             "动态" if delivery.resource.resource_kind == "dynamic" else "视频"
         )
+        quoted = (
+            BilibiliForwardedContent(
+                author_name=delivery.post.reply_to_name,
+                text=delivery.post.reply_to_text,
+                rich_nodes=list(delivery.post.reply_to_rich_nodes),
+                image_urls=list(delivery.post.reply_to_image_urls),
+            )
+            if delivery.post.is_reply
+            and (
+                delivery.post.reply_to_name
+                or delivery.post.reply_to_text
+                or delivery.post.reply_to_image_urls
+            )
+            else None
+        )
         notification = BilibiliNotification(
             kind="comment",
             uid=delivery.post.author_uid,
@@ -246,6 +261,7 @@ class CommentCaptureCoordinator:
             ),
             content_id=delivery.post.id,
             published_at=delivery.post.created_at,
+            forwarded=quoted,
         )
         try:
             await send(delivery.unified_msg_origin, notification)

@@ -227,3 +227,79 @@ def test_every_kind_renders_without_any_picture(kind):
                 note=Note('所属视频', '视频标题'), url='bilibili.com/video/BV1xx')
     card = render_post(post, fonts)
     assert Picture.open(BytesIO(card)).size[0] == 1200
+
+
+def test_pure_unicode_emoji_comment_renders_visible_glyph_or_rejects_blank():
+    from io import BytesIO
+    from PIL import Image as Picture
+    from bilibili_plugin.card_kit import Fonts, Run, load_fonts
+    from bilibili_plugin.push_card import Note, Post, render_post
+
+    font_path = Path(__file__).parents[1] / 'assets' / 'NotoSansSC.ttf'
+    fonts = load_fonts(font_path)
+    empty = Picture.open(BytesIO(render_post(
+        Post(kind='comment', author='心宜不是心仪', avatar=None, published=1795880591, runs=[],
+             note=Note('心宜不是心仪的动态', '如果宜宝是太阳的话'), action='回复了评论'), fonts)))
+    if fonts.emoji:
+        cake = Picture.open(BytesIO(render_post(
+            Post(kind='comment', author='心宜不是心仪', avatar=None, published=1795880591, runs=[Run('🍰')],
+                 note=Note('心宜不是心仪的动态', '如果宜宝是太阳的话'), action='回复了评论'), fonts)))
+        assert cake.height > empty.height
+    bare_fonts = Fonts(font_path)
+    with pytest.raises(ValueError, match='没有可绘制的正文字形'):
+        render_post(Post(kind='comment', author='心宜不是心仪', avatar=None, published=1795880591,
+                         runs=[Run('\U000F0000')], note=Note('心宜不是心仪的动态', '动态'), action='回复了评论'),
+                    bare_fonts)
+
+
+@pytest.mark.asyncio
+async def test_multiple_replies_on_same_dynamic_merge_with_parent_context(source, sdk):
+    now = int(time.time())
+    sdk.users[UID] = {"name": "心宜不是心仪", "face": ""}
+    sdk.dynamics[UID] = dynamics_page(source, now, {"1184775739475492867": 600})
+    sdk.comments[389437928] = [
+        {"rpid": 9001, "rpid_str": "9001", "member": {"mid": "11", "uname": "晓斯晓斯"},
+         "content": {"message": "生日快乐宜宝~"}, "ctime": now - 50, "root": 0, "parent": 0, "rcount": 0, "replies": []},
+        {"rpid": 9002, "rpid_str": "9002", "member": {"mid": "12", "uname": "若叶睦"},
+         "content": {"message": "球一直在哭"}, "ctime": now - 40, "root": 0, "parent": 0, "rcount": 0, "replies": []},
+        {"rpid": 9003, "rpid_str": "9003", "member": {"mid": "13", "uname": "蓝尘不染"},
+         "content": {"message": "生日快乐宝宝"}, "ctime": now - 30, "root": 0, "parent": 0, "rcount": 0, "replies": []},
+    ]
+    async with PluginTest(PACKAGE, config=config(dynamic=False, video=False, comment=True)) as bot:
+        bilibili = bot.host.plugins["bilibili"].instance
+        for task in [task for task in bot.host.tasks if task.get_name() == "bilibili:评论抓取"]:
+            task.cancel()
+        await until(lambda: bilibili.comment_journal is not None
+                    and sum(bilibili.comment_journal.status(now).lifecycle_counts.values()))
+        for _ in range(15):
+            await bilibili.comment_step(now + 1)
+        assert bot.deliveries == []
+
+        # Three fans' root comments get cake/tomato replies from the uploader across sub-comment pages.
+        sdk.comments[389437928] = [
+            {"rpid": 9001, "rpid_str": "9001", "member": {"mid": "11", "uname": "晓斯晓斯"},
+             "content": {"message": "生日快乐宜宝~"}, "ctime": now - 50, "root": 0, "parent": 0, "rcount": 1, "replies": []},
+            {"rpid": 9002, "rpid_str": "9002", "member": {"mid": "12", "uname": "若叶睦"},
+             "content": {"message": "球一直在哭"}, "ctime": now - 40, "root": 0, "parent": 0, "rcount": 1, "replies": []},
+            {"rpid": 9003, "rpid_str": "9003", "member": {"mid": "13", "uname": "蓝尘不染"},
+             "content": {"message": "生日快乐宝宝"}, "ctime": now - 30, "root": 0, "parent": 0, "rcount": 1, "replies": []},
+        ]
+        sdk.sub_comments[(389437928, 9001)] = [
+            {"rpid": 9101, "rpid_str": "9101", "member": {"mid": str(UID), "uname": "心宜不是心仪"},
+             "content": {"message": "🍰"}, "ctime": now + 210, "root": 9001, "parent": 9001, "rcount": 0, "replies": []}]
+        sdk.sub_comments[(389437928, 9002)] = [
+            {"rpid": 9102, "rpid_str": "9102", "member": {"mid": str(UID), "uname": "心宜不是心仪"},
+             "content": {"message": "🍰🍰"}, "ctime": now + 211, "root": 9002, "parent": 9002, "rcount": 0, "replies": []}]
+        sdk.sub_comments[(389437928, 9003)] = [
+            {"rpid": 9103, "rpid_str": "9103", "member": {"mid": str(UID), "uname": "心宜不是心仪"},
+             "content": {"message": "🍅"}, "ctime": now + 212, "root": 9003, "parent": 9003, "rcount": 0, "replies": []}]
+
+        for _ in range(25):
+            if not await bilibili.comment_step(now + 400):
+                break
+        assert len(bot.deliveries) == 1
+        headline, card, _ = bot.deliveries[0].parts
+        assert headline.text == "心宜不是心仪 回复了 3 条评论"
+        assert isinstance(card, Image)
+        assert "@晓斯晓斯" in card.description and "生日快乐宜宝~" in card.description
+        assert "@若叶睦" in card.description and "@蓝尘不染" in card.description

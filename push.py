@@ -5,6 +5,7 @@ retries follow the AstrBot A-SOUL plugin; only the targets changed from message 
 """
 
 import asyncio
+from collections.abc import Sequence
 from dataclasses import asdict, replace
 from io import BytesIO
 import json
@@ -20,9 +21,9 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
 from len_bot.plugin import Image, Invocation, Mention, PluginContext, Sent, Text
 from .card_kit import Run, load_fonts
 from .comment_capture import CommentCaptureCoordinator, CommentCaptureError, CommentRetryPolicy, CommentWorkScheduler
-from .comment_journal import CommentJournal
-from .gateway import (COMMENT_RESOURCE_REFRESH_INTERVAL_SECONDS, BilibiliAuthorCardProfile, BilibiliGateway,
-                      BilibiliMonitorService, BilibiliNotification, build_bilibili_push_config)
+from .comment_journal import CommentJournal, PendingCommentDelivery
+from .gateway import (COMMENT_RESOURCE_REFRESH_INTERVAL_SECONDS, BilibiliAuthorCardProfile, BilibiliForwardedContent,
+                      BilibiliGateway, BilibiliMonitorService, BilibiliNotification, build_bilibili_push_config)
 from .push_card import KIND, ACTION, Note, Post, render_post
 
 Positive = Annotated[int, Field(gt=0)]
@@ -39,6 +40,9 @@ REPORT_INTERVAL_SECONDS = 600
 MAX_IMAGE_BYTES = 12_000_000
 MAX_IMAGE_SIDE = 1600
 IDLE_SECONDS = 30
+COMMENT_BATCH_MAX_WAIT_SECONDS = 45
+COMMENT_BATCH_MAX_ITEMS = 12
+COMMENT_SEND_GAP_SECONDS = 1.5
 
 
 class Follow(BaseModel):
@@ -280,35 +284,60 @@ class PushFeature:
 
     async def _comment_loop(self) -> None:
         while True:
+            sent = False
             try:
-                worked = bool(self.comment_uids()) and await self.comment_step(int(time.time()))
+                if self.comment_uids():
+                    worked, sent = await self._comment_unit(int(time.time()))
+                else:
+                    worked = False
             except asyncio.CancelledError:
                 raise
             except Exception as error:
                 self.report('评论抓取', error)
                 worked = False
-            await asyncio.sleep(0 if worked else 1)
+            await asyncio.sleep(COMMENT_SEND_GAP_SECONDS if sent else (0 if worked else 1))
 
     async def comment_step(self, now: int) -> bool:
-        """One unit of work: deliver one captured comment, or scan one page."""
+        """One unit of work: deliver ready comments, or scan one page."""
+        worked, _ = await self._comment_unit(now)
+        return worked
+
+    async def _comment_unit(self, now: int) -> tuple[bool, bool]:
         journal = self.comment_journal
         scenes = self.comment_scenes()
         journal.cancel_ineligible_deliveries(scenes)
-        if await self.comment_capture.deliver_one(self.send_comment, now):
-            return True
+        if journal.cancel_expired_deliveries(now):
+            return True, False
         journal.activate_reply_gaps(now)
+        batch = journal.next_ready_delivery_batch(
+            now, max_wait_seconds=COMMENT_BATCH_MAX_WAIT_SECONDS, max_items=COMMENT_BATCH_MAX_ITEMS)
+        if batch:
+            ids = [item.delivery_id for item in batch]
+            notification, entries = merged_comment_notification(batch)
+            try:
+                await self.send_comment(batch[0].unified_msg_origin, notification, entries=entries)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                error = classify(exc)
+                delay = self.retry_policy.delay_seconds(max(item.attempt_count for item in batch))
+                journal.fail_deliveries(ids, error.category, error.message, now + delay)
+                return True, False
+            journal.acknowledge_deliveries(ids, now)
+            return True, True
         uids = self.comment_uids()
         task = self.comment_scheduler.next_task(journal, now, uids)
         if task is None:
-            return False
+            return False, False
         await self.comment_capture.run_scan_task(task, target_uids=uids, target_origins=scenes, now=now)
-        return True
+        return True, False
 
-    async def send_comment(self, scene: str, notification: BilibiliNotification) -> None:
+    async def send_comment(self, scene: str, notification: BilibiliNotification, *,
+                           entries: Sequence[BilibiliNotification] = ()) -> None:
         item = next((follow for follow in self.follows if str(follow.uid) == notification.uid), None)
         if item is None or not item.comment or scene not in self.follow_targets(item):
             return  # The author's comments are no longer sent to this scene.
-        await self.send_notification(scene, notification)
+        await self.send_notification(scene, notification, entries=entries)
 
     # ---------- cards ----------
 
@@ -353,18 +382,20 @@ class PushFeature:
         return profile
 
     async def send_notification(self, scene: str, notification: BilibiliNotification, *,
-                                at_all: bool = False) -> Sent:
+                                at_all: bool = False, entries: Sequence[BilibiliNotification] = ()) -> Sent:
         author = notification.author_profile.name or notification.author_name or notification.uid
         action = notification.comment_action_text or ACTION[card_kind(notification)]
         headline = f'{author} {action}'
         try:
-            card = await self.notification_card(notification)
-            parts = [Text(headline), Image(card, describe(notification, headline)), Text(notification.url)]
+            card = await self.notification_card(notification, entries=entries)
+            parts = [Text(headline), Image(card, describe(notification, headline, entries=entries)), Text(notification.url)]
         except asyncio.CancelledError:
             raise
         except Exception as error:
             self.report(f'{KIND[card_kind(notification)]}卡片渲染', error)
-            parts = [Text('\n'.join(part for part in (headline, notification.text[:500], notification.url) if part))]
+            body = ('\n'.join(entry_summary(entry) for entry in entries)[:500]
+                    if entries else notification.text[:500])
+            parts = [Text('\n'.join(part for part in (headline, body, notification.url) if part))]
         return await self.deliver(scene, parts, at_all=at_all)
 
     async def deliver(self, scene: str, parts: list, *, at_all: bool = False) -> Sent:
@@ -377,7 +408,8 @@ class PushFeature:
             raise DeliveryFailed(sent.report)
         return sent
 
-    async def notification_card(self, notification: BilibiliNotification) -> bytes:
+    async def notification_card(self, notification: BilibiliNotification, *,
+                                entries: Sequence[BilibiliNotification] = ()) -> bytes:
         key = f'{notification.kind}:{notification.content_id}'
         cached = self._cards.get(key)
         if cached is not None and time.monotonic() - cached[0] < CARD_TTL_SECONDS:
@@ -394,13 +426,14 @@ class PushFeature:
         if notification.kind == 'comment':
             fallback = BilibiliAuthorCardProfile(uid=notification.uid, name=notification.author_name)
             notification = replace(notification, author_profile=await self.author_profile(notification.uid, fallback))
-        post = await self.build_post(notification)
+        post = await self.build_post(notification, entries=entries)
         card = await asyncio.to_thread(render_post, post, self.fonts)
         self._cards = {k: v for k, v in self._cards.items() if time.monotonic() - v[0] < CARD_TTL_SECONDS}
         self._cards[key] = (time.monotonic(), card)
         return card
 
-    async def build_post(self, notification: BilibiliNotification) -> Post:
+    async def build_post(self, notification: BilibiliNotification, *,
+                         entries: Sequence[BilibiliNotification] = ()) -> Post:
         forwarded = notification.forwarded
         kind = card_kind(notification)
         images = [] if forwarded is not None else notification.image_urls[:9]
@@ -411,6 +444,11 @@ class PushFeature:
         if forwarded is not None:
             urls += [forwarded.avatar_url, *forwarded.image_urls[:9],
                      *(node.image_url for node in forwarded.rich_nodes if node.kind == 'emoji')]
+        for entry in entries:
+            urls += [*entry.image_urls[:9], *(node.image_url for node in entry.rich_nodes if node.kind == 'emoji')]
+            if entry.forwarded is not None:
+                urls += [*entry.forwarded.image_urls[:9],
+                         *(node.image_url for node in entry.forwarded.rich_nodes if node.kind == 'emoji')]
         pictures = await self.fetch_images(urls)
         stats = {}
         if kind != 'comment':
@@ -425,10 +463,25 @@ class PushFeature:
             note = Note(card.subtitle or '预约', card.title)
         quoted = None
         if forwarded is not None:
-            quoted = Post(kind='dynamic', author=forwarded.author_name, avatar=pictures.get(forwarded.avatar_url), published=0,
+            quoted = Post(kind='comment' if kind == 'comment' else 'dynamic', author=forwarded.author_name,
+                          avatar=pictures.get(forwarded.avatar_url), published=0,
                           runs=runs(forwarded.rich_nodes, forwarded.text, pictures), title=forwarded.title,
                           images=[pictures[url] for url in forwarded.image_urls[:9] if pictures.get(url)],
                           timezone=self.push_timezone)
+        built_entries = []
+        for entry in entries:
+            entry_quoted = None
+            if entry.forwarded is not None:
+                entry_quoted = Post(
+                    kind='comment', author=entry.forwarded.author_name, avatar=None, published=0,
+                    runs=runs(entry.forwarded.rich_nodes, entry.forwarded.text, pictures),
+                    images=[pictures[url] for url in entry.forwarded.image_urls[:9] if pictures.get(url)],
+                    timezone=self.push_timezone)
+            built_entries.append(Post(
+                kind='comment', author=entry.author_name or entry.uid, avatar=None, published=entry.published_at,
+                runs=runs(entry.rich_nodes, entry.text, pictures),
+                images=[pictures[url] for url in entry.image_urls[:9] if pictures.get(url)],
+                quoted=entry_quoted, action=entry.comment_action_text, timezone=self.push_timezone))
         text = '' if notification.text == '发布了新动态' and not notification.rich_nodes else notification.text
         nodes = notification.rich_nodes
         if kind == 'video' and notification.title and text.startswith(notification.title):
@@ -441,7 +494,8 @@ class PushFeature:
                     title=notification.title if kind == 'video' else '', cover=pictures.get(notification.cover_url),
                     stats=stats, quoted=quoted, note=note, action=notification.comment_action_text,
                     url=notification.url.removeprefix('https://'), timezone=self.push_timezone,
-                    pendant=pictures.get(notification.author_profile.pendant_url), uid=notification.uid)
+                    pendant=pictures.get(notification.author_profile.pendant_url), uid=notification.uid,
+                    entries=built_entries)
 
     @property
     def push_timezone(self) -> str:
@@ -503,17 +557,80 @@ def runs(nodes, text: str, pictures: dict) -> list[Run]:
             else Run(node.text) for node in nodes]
 
 
-def describe(notification: BilibiliNotification, headline: str) -> str:
+def comment_notification(delivery: PendingCommentDelivery) -> BilibiliNotification:
+    post = delivery.post
+    resource = delivery.resource
+    resource_kind = '动态' if resource.resource_kind == 'dynamic' else '视频'
+    text = post.text
+    nodes = list(post.rich_nodes)
+    quoted = None
+    if post.is_reply and (post.reply_to_name or post.reply_to_text or post.reply_to_image_urls):
+        if post.reply_to_name and post.reply_to_text:
+            prefix = f'回复 @{post.reply_to_name} :'
+            if text.startswith(prefix) and text[len(prefix):].strip():
+                text = text[len(prefix):].lstrip()
+                if nodes and nodes[0].kind == 'text' and nodes[0].text.startswith(prefix):
+                    rest = nodes[0].text[len(prefix):].lstrip()
+                    nodes = ([replace(nodes[0], text=rest)] if rest else []) + nodes[1:]
+        quoted = BilibiliForwardedContent(
+            author_name=post.reply_to_name,
+            text=post.reply_to_text,
+            rich_nodes=list(post.reply_to_rich_nodes),
+            image_urls=list(post.reply_to_image_urls[:9]),
+        )
+    return BilibiliNotification(
+        kind='comment', uid=post.author_uid, author_name=post.author_name, title='', url=resource.url,
+        text=text, rich_nodes=nodes, image_urls=list(post.image_urls), comment_created_at=post.created_at,
+        comment_resource_owner_name=resource.owner_name, comment_resource_kind=resource_kind,
+        comment_resource_title=resource.title,
+        comment_action_text='回复了评论' if post.is_reply else '发表了评论',
+        content_id=post.id, published_at=post.created_at, forwarded=quoted)
+
+
+def merged_comment_notification(
+    batch: Sequence[PendingCommentDelivery],
+) -> tuple[BilibiliNotification, tuple[BilibiliNotification, ...]]:
+    items = tuple(comment_notification(item) for item in batch)
+    if len(items) == 1:
+        return items[0], ()
+    replies = [item.post.is_reply for item in batch]
+    action = (f'回复了 {len(items)} 条评论' if all(replies) else
+              f'发表了 {len(items)} 条评论' if not any(replies) else
+              f'发表/回复了 {len(items)} 条评论')
+    return replace(items[0], text='', rich_nodes=[], image_urls=[], forwarded=None,
+                   comment_action_text=action, content_id='batch:' + ','.join(item.content_id for item in items),
+                   published_at=items[-1].published_at), items
+
+
+def entry_summary(entry: BilibiliNotification) -> str:
+    prefix = f'回复 @{entry.forwarded.author_name}：' if entry.forwarded and entry.forwarded.author_name else ''
+    target = f'（{entry.forwarded.text[:60]}）' if entry.forwarded and entry.forwarded.text else ''
+    body = entry.text[:120] or ('[图片]' if entry.image_urls else '')
+    return f'{prefix}{body}{target}'.strip()
+
+
+def describe(notification: BilibiliNotification, headline: str, *,
+             entries: Sequence[BilibiliNotification] = ()) -> str:
     lines = [f'B站{KIND[card_kind(notification)]}卡片：{headline}']
     if notification.kind == 'comment':
         lines.append(f'所在：{notification.comment_resource_owner_name}的{notification.comment_resource_kind}'
                      f'《{notification.comment_resource_title}》')
     if notification.kind == 'video' and notification.title:
         lines.append(f'标题：{notification.title}')
-    if notification.text and notification.text != '发布了新动态':
-        lines.append(notification.text[:400])
-    if notification.forwarded is not None:
-        lines.append(f'转发自 @{notification.forwarded.author_name}：{notification.forwarded.text[:200]}')
+    if entries:
+        for entry in entries[:8]:
+            lines.append(f'- {entry_summary(entry)}')
+    else:
+        if notification.kind == 'comment' and notification.forwarded is not None:
+            who = f' @{notification.forwarded.author_name}' if notification.forwarded.author_name else ''
+            if notification.forwarded.text:
+                lines.append(f'原评论{who}：{notification.forwarded.text[:200]}')
+            elif who:
+                lines.append(f'原评论{who}')
+        if notification.text and notification.text != '发布了新动态':
+            lines.append(notification.text[:400])
+        if notification.kind != 'comment' and notification.forwarded is not None:
+            lines.append(f'转发自 @{notification.forwarded.author_name}：{notification.forwarded.text[:200]}')
     lines.append(notification.url)
     return '\n'.join(lines)
 

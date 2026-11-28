@@ -47,6 +47,7 @@ class Post:
     timezone: str = "Asia/Shanghai"
     pendant: Image.Image | None = None
     uid: str = ""
+    entries: list["Post"] = field(default_factory=list)
 
 
 KIND = {"dynamic": "动态", "video": "新视频", "repost": "转发", "live": "正在直播", "comment": "评论"}
@@ -67,12 +68,20 @@ def has_text(runs: list[Run]) -> bool:
     return any(run.image is not None or run.text.strip() for run in runs)
 
 
-def rich_text(card: Card, runs: list[Run], gap: float) -> None:
+def body_lines(fonts: Fonts, runs: list[Run], style: Style, width: int, limit: int) -> list:
     if not has_text(runs):
-        return
-    lines = clip(card.fonts, layout(card.fonts, runs, BODY, card.inner), BODY, card.inner, MAX_BODY_LINES)
+        return []
+    lines = clip(fonts, layout(fonts, runs, style, width), style, width, limit)
+    return lines if any(lines) else []
+
+
+def rich_text(card: Card, runs: list[Run], gap: float) -> bool:
+    lines = body_lines(card.fonts, runs, BODY, card.inner, MAX_BODY_LINES)
+    if not lines:
+        return False
     card.add(len(lines) * line_height(BODY, BODY_RATIO),
              lambda canvas, x, y, w: draw_lines(canvas, card.fonts, lines, x, y, BODY, BODY_RATIO), gap=gap)
+    return True
 
 
 def single_picture(image: Image.Image, width: int, limit: int) -> Image.Image:
@@ -110,10 +119,10 @@ def picture_block(images: list[Image.Image], width: int, single_limit: int, cell
     return rows * cell_h + (rows - 1) * px(GRID_GAP), paint
 
 
-def pictures(card: Card, post: Post) -> None:
+def pictures(card: Card, post: Post, gap: float = 17) -> bool:
     images = [post.cover] if post.kind in ("video", "live") and post.cover is not None else post.images
     if not images:
-        return
+        return False
     height, paint = picture_block(images, card.inner, px(SINGLE_MAX_HEIGHT), px(CELL_HEIGHT))
 
     def draw(canvas, x, y, width):
@@ -124,7 +133,8 @@ def pictures(card: Card, post: Post) -> None:
             draw_chip(canvas, card.fonts, x + width - w - px(10), y + height - px(34), post.badge, SURFACE, INK, style=style,
                       pad_x=9, height=24)
 
-    card.add(height, draw, gap=17)
+    card.add(height, draw, gap=gap)
+    return True
 
 
 def title_block(card: Card, post: Post) -> None:
@@ -139,20 +149,25 @@ def title_block(card: Card, post: Post) -> None:
         card.add(px(26), lambda canvas, x, y, w: draw_text(canvas, fonts, x, y + px(13), post.meta, meta, anchor="lm"), gap=8)
 
 
-def quoted(card: Card, post: Post) -> None:
-    """A repost keeps the original inside a gray block with a pink bar, under a small kicker."""
+def quoted(card: Card, post: Post, *, label: str = "转发内容", max_lines: int = MAX_BODY_LINES // 2,
+           gap: float = 17) -> None:
+    """A repost or replied-to comment inside a gray block with a pink bar, under a small kicker."""
     fonts = card.fonts
     pad_left, pad = px(19), px(16)
     inner = card.inner - pad_left - pad
     avatar_size = px(23)
+    has_author = bool(post.author or post.avatar is not None or post.published)
     title_style = Style(15, weight=750, color="#34343d")
     body = Style(14.5, color=INK_2)
     title = paragraph(fonts, post.title, title_style, inner, 2)
-    lines = clip(fonts, layout(fonts, post.runs, body, inner), body, inner, MAX_BODY_LINES // 2) if has_text(post.runs) else []
+    lines = body_lines(fonts, post.runs, body, inner, max_lines)
     block = picture_block(post.images, inner, px(310), px(110)) if post.images else None
+    if not has_author and not title and not lines and block is None:
+        return
     title_h = len(title) * line_height(title_style, 1.45)
     body_h = len(lines) * line_height(body, 1.62)
-    height = (pad + px(16) + px(9) + avatar_size + (px(10) + title_h if title else 0) + (px(7) + body_h if lines else 0)
+    author_h = (px(9) + avatar_size) if has_author else 0
+    height = (pad + px(16) + author_h + (px(10) + title_h if title else 0) + (px(7) + body_h if lines else 0)
               + (px(11) + block[0] if block else 0) + pad)
 
     def paint(canvas, x, y, width):
@@ -161,19 +176,24 @@ def quoted(card: Card, post: Post) -> None:
         ring(canvas, box, px(RADIUS), QUOTE_LINE, max(1, px(0.5)))
         bar_w = px(3.5)
         canvas.paste(ramp((bar_w, height - 2 * px(RADIUS)), QUOTE_BAR, vertical=True), (x, y + px(RADIUS)))
-        draw_text(canvas, fonts, x + pad_left, y + pad + px(7), "转发内容", Style(12.5, weight=800, color=LABEL), anchor="lm")
-        top = y + pad + px(16) + px(9)
-        tx = x + pad_left
-        if post.avatar is not None:
-            canvas.alpha_composite(circle(post.avatar, avatar_size), (tx, top))
-            tx += avatar_size + px(7)
-        author_style = Style(14.5, weight=800, color=PINK_TEXT)
-        right = draw_text(canvas, fonts, tx, top + avatar_size // 2, "@" + fit(fonts, post.author, author_style, inner // 2),
-                          author_style, anchor="lm")
-        if post.published:
-            draw_text(canvas, fonts, right + px(8), top + avatar_size // 2, when(post.published, post.timezone),
-                      Style(12.5, color=MUTED), anchor="lm")
-        cy = top + avatar_size
+        draw_text(canvas, fonts, x + pad_left, y + pad + px(7), label, Style(12.5, weight=800, color=LABEL), anchor="lm")
+        cy = y + pad + px(16)
+        if has_author:
+            top = cy + px(9)
+            tx = x + pad_left
+            if post.avatar is not None:
+                canvas.alpha_composite(circle(post.avatar, avatar_size), (tx, top))
+                tx += avatar_size + px(7)
+            if post.author:
+                author_style = Style(14.5, weight=800, color=PINK_TEXT)
+                right = draw_text(canvas, fonts, tx, top + avatar_size // 2,
+                                  "@" + fit(fonts, post.author, author_style, inner // 2), author_style, anchor="lm")
+            else:
+                right = tx
+            if post.published:
+                draw_text(canvas, fonts, right + px(8), top + avatar_size // 2, when(post.published, post.timezone),
+                          Style(12.5, color=MUTED), anchor="lm")
+            cy = top + avatar_size
         if title:
             cy = draw_lines(canvas, fonts, title, x + pad_left, cy + px(10), title_style, 1.45)
         if lines:
@@ -181,7 +201,35 @@ def quoted(card: Card, post: Post) -> None:
         if block:
             block[1](canvas, x + pad_left, cy + px(11))
 
-    card.add(height, paint, gap=17)
+    card.add(height, paint, gap=gap)
+
+
+def reply_target(card: Card, post: Post, *, gap: float = 14) -> None:
+    """Compact one-box target for merged comment cards: @author followed by the replied-to comment."""
+    fonts = card.fonts
+    pad_left, pad_x, pad_y = px(15), px(12), px(9)
+    inner = card.inner - pad_left - pad_x
+    style = Style(13.5, color=INK_2)
+    prefix = f"@{post.author}：" if post.author else ""
+    runs = ([Run(prefix)] if prefix else []) + list(post.runs)
+    if post.images and not has_text(post.runs):
+        runs.append(Run("[图片]"))
+    lines = body_lines(fonts, runs, style, inner, 2)
+    if not lines:
+        return
+    height = 2 * pad_y + len(lines) * line_height(style, 1.52)
+
+    def paint(canvas, x, y, width):
+        box = (x, y, x + width, y + height)
+        fill(canvas, box, px(10), QUOTE_FILL)
+        ring(canvas, box, px(10), QUOTE_LINE, max(1, px(0.5)))
+        bar_w = px(3)
+        bar_r = px(10)
+        if height > 2 * bar_r:
+            canvas.paste(ramp((bar_w, height - 2 * bar_r), QUOTE_BAR, vertical=True), (x, y + bar_r))
+        draw_lines(canvas, fonts, lines, x + pad_left, y + pad_y, style, 1.52)
+
+    card.add(height, paint, gap=gap)
 
 
 def reservation(card: Card, item: Note) -> None:
@@ -290,6 +338,29 @@ def qr_image(url: str) -> Image.Image:
     return code.make_image(fill_color="#242424", back_color=SURFACE).convert("RGB")
 
 
+def comment_entries(card: Card, entries: list[Post]) -> None:
+    rendered = 0
+    for index, entry in enumerate(entries):
+        lines = body_lines(card.fonts, entry.runs, BODY, card.inner, 8)
+        if not lines and not entry.images:
+            continue
+        if rendered:
+            divider(card, 14, dashed=True)
+        gap = 12 if rendered else 16
+        if entry.quoted is not None:
+            reply_target(card, entry.quoted, gap=gap)
+            gap = 8
+        if lines:
+            card.add(len(lines) * line_height(BODY, BODY_RATIO),
+                     lambda canvas, x, y, w, ls=lines: draw_lines(canvas, card.fonts, ls, x, y, BODY, BODY_RATIO),
+                     gap=gap)
+            gap = 10
+        pictures(card, entry, gap=gap)
+        rendered += 1
+    if not rendered and any(has_text(entry.runs) or entry.images for entry in entries):
+        raise ValueError("评论卡片没有可绘制的正文字形")
+
+
 def render_post(post: Post, fonts: Fonts) -> bytes:
     comment = post.kind == "comment"
     card = Card(fonts, strip=5.5 if comment else 7)
@@ -299,8 +370,22 @@ def render_post(post: Post, fonts: Fonts) -> bytes:
                   kind="" if comment else KIND[post.kind], kind_dot=live)
     if comment:
         comment_context(card, post)
-        heading(card, "评论内容", 17)
-        rich_text(card, post.runs, 8)
+        if post.entries:
+            heading(card, "评论内容", 17)
+            comment_entries(card, post.entries)
+        else:
+            if post.quoted is not None:
+                quoted(card, post.quoted, label="原评论", max_lines=6, gap=16)
+            lines = body_lines(card.fonts, post.runs, BODY, card.inner, MAX_BODY_LINES)
+            if lines or post.images:
+                heading(card, "评论内容", 17)
+                if lines:
+                    card.add(len(lines) * line_height(BODY, BODY_RATIO),
+                             lambda canvas, x, y, w: draw_lines(canvas, card.fonts, lines, x, y, BODY, BODY_RATIO),
+                             gap=8)
+                pictures(card, post, gap=10 if lines else 8)
+            elif has_text(post.runs):
+                raise ValueError("评论卡片没有可绘制的正文字形")
         signature(card)
         return card.render()
     title_block(card, post)

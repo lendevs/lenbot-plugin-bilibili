@@ -204,6 +204,10 @@ class BilibiliCommentPost:
     image_urls: List[str] = field(default_factory=list)
     reply_count: int = 0
     rich_nodes: List[BilibiliRichTextNode] = field(default_factory=list)
+    reply_to_name: str = ""
+    reply_to_text: str = ""
+    reply_to_rich_nodes: List[BilibiliRichTextNode] = field(default_factory=list)
+    reply_to_image_urls: List[str] = field(default_factory=list)
 
 
 class BilibiliCommentPayloadError(ValueError):

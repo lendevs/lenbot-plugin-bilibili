@@ -1578,70 +1578,85 @@ class CommentJournal:
             terminal_reply_count=int(terminal_reply_row["count"]),
         )
 
-    def next_due_delivery(self, now: int) -> PendingCommentDelivery | None:
-        row = self._connection.execute(
-            """
-            SELECT
-                event_delivery.delivery_id,
-                event_delivery.event_id,
-                event_delivery.unified_msg_origin,
-                event_delivery.attempt_count,
-                observed_comment.rpid,
-                observed_comment.author_uid,
-                observed_comment.author_name,
-                observed_comment.text,
-                observed_comment.created_at,
-                observed_comment.is_reply,
-                observed_comment.root_rpid,
-                observed_comment.parent_rpid,
-                observed_comment.image_urls_json,
-                observed_comment.rich_nodes_json,
-                resource_lifecycle.owner_uid,
-                resource_lifecycle.owner_name,
-                resource_lifecycle.resource_key,
-                resource_lifecycle.resource_kind,
-                resource_lifecycle.oid,
-                resource_lifecycle.type_value,
-                resource_lifecycle.title,
-                resource_lifecycle.url
-            FROM event_delivery
-            JOIN comment_event USING(event_id)
-            JOIN observed_comment
-              ON observed_comment.lifecycle_id = comment_event.lifecycle_id
-             AND observed_comment.rpid = comment_event.rpid
-            JOIN resource_lifecycle
-              ON resource_lifecycle.lifecycle_id = comment_event.lifecycle_id
-            WHERE event_delivery.state = 'pending'
-              AND event_delivery.next_attempt_at <= ?
-            ORDER BY event_delivery.next_attempt_at, event_delivery.delivery_id
-            LIMIT 1
-            """,
-            (int(now),),
-        ).fetchone()
-        if row is None:
-            return None
-        raw_images = json.loads(str(row["image_urls_json"] or "[]"))
-        image_urls = (
-            [str(value) for value in raw_images]
-            if isinstance(raw_images, list)
-            else []
-        )
-        raw_nodes = json.loads(str(row["rich_nodes_json"] or "[]"))
-        rich_nodes = [
+    _DELIVERY_SELECT_SQL = """
+        SELECT
+            event_delivery.delivery_id,
+            event_delivery.event_id,
+            event_delivery.unified_msg_origin,
+            event_delivery.attempt_count,
+            comment_event.lifecycle_id,
+            comment_event.captured_at,
+            observed_comment.rpid,
+            observed_comment.author_uid,
+            observed_comment.author_name,
+            observed_comment.text,
+            observed_comment.created_at,
+            observed_comment.is_reply,
+            observed_comment.root_rpid,
+            observed_comment.parent_rpid,
+            observed_comment.image_urls_json,
+            observed_comment.rich_nodes_json,
+            COALESCE(parent_obs.author_name, root_obs.author_name, '') AS reply_to_name,
+            COALESCE(parent_obs.text, root_obs.text, '') AS reply_to_text,
+            COALESCE(parent_obs.image_urls_json, root_obs.image_urls_json, '[]') AS reply_to_image_urls_json,
+            COALESCE(parent_obs.rich_nodes_json, root_obs.rich_nodes_json, '[]') AS reply_to_rich_nodes_json,
+            resource_lifecycle.owner_uid,
+            resource_lifecycle.owner_name,
+            resource_lifecycle.resource_key,
+            resource_lifecycle.resource_kind,
+            resource_lifecycle.oid,
+            resource_lifecycle.type_value,
+            resource_lifecycle.title,
+            resource_lifecycle.url,
+            resource_lifecycle.resource_published_at
+        FROM event_delivery
+        JOIN comment_event USING(event_id)
+        JOIN observed_comment
+          ON observed_comment.lifecycle_id = comment_event.lifecycle_id
+         AND observed_comment.rpid = comment_event.rpid
+        LEFT JOIN observed_comment AS parent_obs
+          ON observed_comment.is_reply = 1
+         AND parent_obs.lifecycle_id = observed_comment.lifecycle_id
+         AND parent_obs.rpid = observed_comment.parent_rpid
+         AND parent_obs.rpid != observed_comment.rpid
+        LEFT JOIN observed_comment AS root_obs
+          ON observed_comment.is_reply = 1
+         AND parent_obs.rpid IS NULL
+         AND root_obs.lifecycle_id = observed_comment.lifecycle_id
+         AND root_obs.rpid = observed_comment.root_rpid
+         AND root_obs.rpid != observed_comment.rpid
+        JOIN resource_lifecycle
+          ON resource_lifecycle.lifecycle_id = comment_event.lifecycle_id
+    """
+
+    @staticmethod
+    def _decode_image_urls(raw_json: object) -> list[str]:
+        parsed = json.loads(str(raw_json or "[]"))
+        return [str(value) for value in parsed] if isinstance(parsed, list) else []
+
+    @staticmethod
+    def _decode_rich_nodes(raw_json: object) -> list[BilibiliRichTextNode]:
+        parsed = json.loads(str(raw_json or "[]"))
+        if not isinstance(parsed, list):
+            return []
+        return [
             BilibiliRichTextNode(
                 kind=str(value.get("kind", "") or ""),
                 text=str(value.get("text", "") or ""),
                 image_url=str(value.get("image_url", "") or ""),
                 url=str(value.get("url", "") or ""),
             )
-            for value in raw_nodes
+            for value in parsed
             if isinstance(value, dict) and str(value.get("kind", "") or "")
-        ] if isinstance(raw_nodes, list) else []
+        ]
+
+    @classmethod
+    def _row_to_delivery(cls, row: sqlite3.Row) -> PendingCommentDelivery:
         return PendingCommentDelivery(
             delivery_id=int(row["delivery_id"]),
             event_id=int(row["event_id"]),
             unified_msg_origin=str(row["unified_msg_origin"]),
-            resource=self._resource_from_row(row),
+            resource=cls._resource_from_row(row),
             post=BilibiliCommentPost(
                 id=str(row["rpid"]),
                 author_uid=str(row["author_uid"]),
@@ -1651,23 +1666,134 @@ class CommentJournal:
                 is_reply=bool(row["is_reply"]),
                 root_id=str(row["root_rpid"]),
                 parent_id=str(row["parent_rpid"]),
-                image_urls=image_urls,
-                rich_nodes=rich_nodes,
+                image_urls=cls._decode_image_urls(row["image_urls_json"]),
+                rich_nodes=cls._decode_rich_nodes(row["rich_nodes_json"]),
+                reply_to_name=str(row["reply_to_name"] or ""),
+                reply_to_text=str(row["reply_to_text"] or ""),
+                reply_to_image_urls=cls._decode_image_urls(
+                    row["reply_to_image_urls_json"]
+                ),
+                reply_to_rich_nodes=cls._decode_rich_nodes(
+                    row["reply_to_rich_nodes_json"]
+                ),
             ),
             attempt_count=int(row["attempt_count"]),
         )
 
-    def acknowledge_delivery(self, delivery_id: int, acknowledged_at: int) -> None:
+    def next_due_delivery(self, now: int) -> PendingCommentDelivery | None:
+        row = self._connection.execute(
+            f"""
+            {self._DELIVERY_SELECT_SQL}
+            WHERE event_delivery.state = 'pending'
+              AND event_delivery.next_attempt_at <= ?
+            ORDER BY event_delivery.next_attempt_at, event_delivery.delivery_id
+            LIMIT 1
+            """,
+            (int(now),),
+        ).fetchone()
+        return None if row is None else self._row_to_delivery(row)
+
+    def cancel_expired_deliveries(self, now: int) -> int:
+        cutoff = int(now) - COMMENT_NOTIFICATION_MAX_AGE_SECONDS
         with self._connection:
-            self._connection.execute(
+            cursor = self._connection.execute(
                 """
                 UPDATE event_delivery
-                SET state = 'acknowledged', acknowledged_at = ?,
-                    last_error_category = '', last_error_message = ''
-                WHERE delivery_id = ? AND state = 'pending'
+                SET state = 'cancelled'
+                WHERE state = 'pending'
+                  AND next_attempt_at <= ?
+                  AND event_id IN (
+                      SELECT comment_event.event_id
+                      FROM comment_event
+                      JOIN observed_comment
+                        ON observed_comment.lifecycle_id = comment_event.lifecycle_id
+                       AND observed_comment.rpid = comment_event.rpid
+                      WHERE observed_comment.created_at < ?
+                  )
                 """,
-                (int(acknowledged_at), int(delivery_id)),
+                (int(now), cutoff),
             )
+        return max(0, cursor.rowcount)
+
+    def next_ready_delivery_batch(
+        self,
+        now: int,
+        *,
+        max_wait_seconds: int = 45,
+        max_items: int = 12,
+    ) -> tuple[PendingCommentDelivery, ...]:
+        wait_cutoff = int(now) - max(0, int(max_wait_seconds))
+        head = self._connection.execute(
+            """
+            SELECT
+                event_delivery.unified_msg_origin,
+                comment_event.lifecycle_id,
+                observed_comment.author_uid
+            FROM event_delivery
+            JOIN comment_event USING(event_id)
+            JOIN observed_comment
+              ON observed_comment.lifecycle_id = comment_event.lifecycle_id
+             AND observed_comment.rpid = comment_event.rpid
+            WHERE event_delivery.state = 'pending'
+              AND event_delivery.next_attempt_at <= ?
+              AND (
+                  comment_event.captured_at <= ?
+                  OR NOT EXISTS (
+                      SELECT 1 FROM scan_task
+                      WHERE scan_task.lifecycle_id = comment_event.lifecycle_id
+                        AND scan_task.task_state = 'scheduled'
+                        AND scan_task.scan_lane IN ('head', 'reply')
+                        AND scan_task.next_attempt_at <= ?
+                  )
+              )
+            ORDER BY event_delivery.next_attempt_at, event_delivery.delivery_id
+            LIMIT 1
+            """,
+            (int(now), wait_cutoff, int(now)),
+        ).fetchone()
+        if head is None:
+            return ()
+        rows = self._connection.execute(
+            f"""
+            {self._DELIVERY_SELECT_SQL}
+            WHERE event_delivery.state = 'pending'
+              AND event_delivery.next_attempt_at <= ?
+              AND event_delivery.unified_msg_origin = ?
+              AND comment_event.lifecycle_id = ?
+              AND observed_comment.author_uid = ?
+            ORDER BY observed_comment.created_at, event_delivery.delivery_id
+            LIMIT ?
+            """,
+            (
+                int(now),
+                str(head["unified_msg_origin"]),
+                str(head["lifecycle_id"]),
+                str(head["author_uid"]),
+                max(1, int(max_items)),
+            ),
+        ).fetchall()
+        return tuple(self._row_to_delivery(row) for row in rows)
+
+    def acknowledge_deliveries(
+        self, delivery_ids: Sequence[int], acknowledged_at: int
+    ) -> None:
+        ids = [int(value) for value in delivery_ids]
+        if not ids:
+            return
+        placeholders = ",".join("?" for _ in ids)
+        with self._connection:
+            self._connection.execute(
+                f"""
+                UPDATE event_delivery
+                SET state = 'acknowledged', acknowledged_at = ?,
+                      last_error_category = '', last_error_message = ''
+                WHERE delivery_id IN ({placeholders}) AND state = 'pending'
+                """,
+                (int(acknowledged_at), *ids),
+            )
+
+    def acknowledge_delivery(self, delivery_id: int, acknowledged_at: int) -> None:
+        self.acknowledge_deliveries([delivery_id], acknowledged_at)
 
     def cancel_delivery(self, delivery_id: int) -> None:
         with self._connection:
@@ -1680,6 +1806,29 @@ class CommentJournal:
                 (int(delivery_id),),
             )
 
+    def fail_deliveries(
+        self,
+        delivery_ids: Sequence[int],
+        category: str,
+        message: str,
+        next_attempt_at: int,
+    ) -> None:
+        ids = [int(value) for value in delivery_ids]
+        if not ids:
+            return
+        placeholders = ",".join("?" for _ in ids)
+        with self._connection:
+            self._connection.execute(
+                f"""
+                UPDATE event_delivery
+                SET attempt_count = attempt_count + 1,
+                    last_error_category = ?, last_error_message = ?,
+                    next_attempt_at = ?
+                WHERE delivery_id IN ({placeholders}) AND state = 'pending'
+                """,
+                (str(category), str(message), int(next_attempt_at), *ids),
+            )
+
     def fail_delivery(
         self,
         delivery_id: int,
@@ -1687,17 +1836,9 @@ class CommentJournal:
         message: str,
         next_attempt_at: int,
     ) -> None:
-        with self._connection:
-            self._connection.execute(
-                """
-                UPDATE event_delivery
-                SET attempt_count = attempt_count + 1,
-                    last_error_category = ?, last_error_message = ?,
-                    next_attempt_at = ?
-                WHERE delivery_id = ? AND state = 'pending'
-                """,
-                (str(category), str(message), int(next_attempt_at), int(delivery_id)),
-            )
+        self.fail_deliveries(
+            [delivery_id], category, message, next_attempt_at
+        )
 
     def cancel_ineligible_deliveries(
         self, active_origins: Sequence[str]

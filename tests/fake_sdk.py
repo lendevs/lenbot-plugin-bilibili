@@ -16,6 +16,7 @@ class FakeSdk:
         self.dynamics: dict[int, dict] = {}
         self.videos: dict[int, dict] = {}
         self.comments: dict[int, list[dict]] = {}
+        self.sub_comments: dict[tuple[int, int], list[dict]] = {}
         self.calls: list[tuple] = []
         sdk = self
 
@@ -57,7 +58,8 @@ class FakeSdk:
                 self.oid, self.rpid = oid, rpid
 
             async def get_sub_comments(self, page_index=1, page_size=20):
-                return {"replies": [], "page": {"count": 0, "num": page_index, "size": page_size}}
+                replies = list(sdk.sub_comments.get((self.oid, self.rpid), [])) if page_index == 1 else []
+                return {"replies": replies, "page": {"count": len(replies), "num": page_index, "size": page_size}}
 
         class Video:
             def __init__(self, bvid, credential=None):
