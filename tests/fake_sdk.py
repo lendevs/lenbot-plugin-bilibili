@@ -16,6 +16,7 @@ class FakeSdk:
         self.dynamics: dict[int, dict] = {}
         self.videos: dict[int, dict] = {}
         self.comments: dict[int, list[dict]] = {}
+        self.comment_pages: dict[tuple[int, str], tuple[list[dict], str]] = {}
         self.sub_comments: dict[tuple[int, int], list[dict]] = {}
         self.calls: list[tuple] = []
         sdk = self
@@ -50,6 +51,10 @@ class FakeSdk:
 
         async def get_comments_lazy(oid, type_, offset="", order=None, credential=None):
             sdk.calls.append(("comments", oid, offset))
+            if (oid, offset) in sdk.comment_pages:
+                replies, next_offset = sdk.comment_pages[(oid, offset)]
+                return {"replies": list(replies), "top_replies": [],
+                        "cursor": {"is_end": not bool(next_offset), "pagination_reply": {"next_offset": next_offset}}}
             return {"replies": list(sdk.comments.get(oid, [])), "top_replies": [],
                     "cursor": {"is_end": True, "pagination_reply": {"next_offset": ""}}}
 

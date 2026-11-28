@@ -303,3 +303,81 @@ async def test_multiple_replies_on_same_dynamic_merge_with_parent_context(source
         assert isinstance(card, Image)
         assert "@晓斯晓斯" in card.description and "生日快乐宜宝~" in card.description
         assert "@若叶睦" in card.description and "@蓝尘不染" in card.description
+
+
+@pytest.mark.asyncio
+async def test_multipage_reconcile_sweeps_all_pages_and_replies_into_single_card(source, sdk):
+    now = int(time.time())
+    other_uid = 672328094
+    sdk.users[UID] = {"name": "心宜不是心仪", "face": ""}
+    sdk.users[other_uid] = {"name": "嘉然今天吃什么", "face": ""}
+    sdk.dynamics[UID] = dynamics_page(source, now, {"1184775739475492867": 600})
+    other_page = dynamics_page(source, now, {"1184672110523449360": 600})
+    other_page["items"][0]["modules"]["module_author"]["mid"] = other_uid
+    sdk.dynamics[other_uid] = other_page
+    sdk.comment_pages[(389437928, "")] = (
+        [{"rpid": 9001, "rpid_str": "9001", "member": {"mid": "11", "uname": "粉丝甲"},
+          "content": {"message": "第一页"}, "ctime": now - 20, "root": 0, "parent": 0, "rcount": 0, "replies": []}],
+        "page-2",
+    )
+    sdk.comment_pages[(389437928, "page-2")] = (
+        [{"rpid": 9002, "rpid_str": "9002", "member": {"mid": "12", "uname": "粉丝乙"},
+          "content": {"message": "第二页"}, "ctime": now - 40, "root": 0, "parent": 0, "rcount": 0, "replies": []},
+         {"rpid": 9003, "rpid_str": "9003", "member": {"mid": "13", "uname": "粉丝丙"},
+          "content": {"message": "第三楼"}, "ctime": now - 50, "root": 0, "parent": 0, "rcount": 0, "replies": []}],
+        "",
+    )
+    cfg = {
+        "follows": [
+            {"uid": other_uid, "name": "嘉然", "scenes": [SCENE], "dynamic": False, "video": False, "comment": True},
+            {"uid": UID, "name": "心宜", "scenes": [SCENE], "dynamic": False, "video": False, "comment": True},
+        ],
+        "sessdata": "synthetic",
+        "comment_request_seconds": 0.5,
+    }
+    async with PluginTest(PACKAGE, config=cfg) as bot:
+        bilibili = bot.host.plugins["bilibili"].instance
+        for task in [task for task in bot.host.tasks if task.get_name() == "bilibili:评论抓取"]:
+            task.cancel()
+        await until(lambda: bilibili.comment_journal is not None
+                    and sum(bilibili.comment_journal.status(now).lifecycle_counts.values()) >= 2)
+        for _ in range(20):
+            await bilibili.comment_step(now + 1)
+        assert bot.deliveries == []
+
+        # 6 hours later, reconcile walks page 1 -> page 2 and discovers embedded + sub-comment replies across both pages,
+        # advancing simulated clock by 50s between steps (which previously exceeded 45s and split into multiple cards).
+        sdk.comment_pages[(389437928, "")] = (
+            [{"rpid": 9001, "rpid_str": "9001", "member": {"mid": "11", "uname": "粉丝甲"},
+              "content": {"message": "第一页"}, "ctime": now - 20, "root": 0, "parent": 0, "rcount": 1,
+              "replies": [{"rpid": 9101, "rpid_str": "9101", "member": {"mid": str(UID), "uname": "心宜不是心仪"},
+                           "content": {"message": "🍰"}, "ctime": now + 300, "root": 9001, "parent": 9001,
+                           "rcount": 0, "replies": []}]}],
+            "page-2",
+        )
+        sdk.comment_pages[(389437928, "page-2")] = (
+            [{"rpid": 9002, "rpid_str": "9002", "member": {"mid": "12", "uname": "粉丝乙"},
+              "content": {"message": "第二页"}, "ctime": now - 40, "root": 0, "parent": 0, "rcount": 1, "replies": []},
+             {"rpid": 9003, "rpid_str": "9003", "member": {"mid": "13", "uname": "粉丝丙"},
+              "content": {"message": "第三楼"}, "ctime": now - 50, "root": 0, "parent": 0, "rcount": 1, "replies": []}],
+            "",
+        )
+        sdk.sub_comments[(389437928, 9001)] = [
+            {"rpid": 9101, "rpid_str": "9101", "member": {"mid": str(UID), "uname": "心宜不是心仪"},
+             "content": {"message": "🍰"}, "ctime": now + 300, "root": 9001, "parent": 9001, "rcount": 0, "replies": []}]
+        sdk.sub_comments[(389437928, 9002)] = [
+            {"rpid": 9102, "rpid_str": "9102", "member": {"mid": str(UID), "uname": "心宜不是心仪"},
+             "content": {"message": "🍰🍰"}, "ctime": now + 310, "root": 9002, "parent": 9002, "rcount": 0, "replies": []}]
+        sdk.sub_comments[(389437928, 9003)] = [
+            {"rpid": 9103, "rpid_str": "9103", "member": {"mid": str(UID), "uname": "心宜不是心仪"},
+             "content": {"message": "🍅"}, "ctime": now + 320, "root": 9003, "parent": 9003, "rcount": 0, "replies": []}]
+
+        clock = now + 21_700
+        for _ in range(30):
+            clock += 20
+            if not await bilibili.comment_step(clock):
+                break
+        assert len(bot.deliveries) == 1
+        headline, card, _ = bot.deliveries[0].parts
+        assert headline.text == "心宜不是心仪 回复了 3 条评论"
+        assert "@粉丝甲" in card.description and "@粉丝乙" in card.description and "@粉丝丙" in card.description

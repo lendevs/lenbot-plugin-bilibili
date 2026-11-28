@@ -74,6 +74,17 @@ class CommentWorkScheduler:
         now: int,
         owner_uids: Sequence[str],
     ) -> CommentScanTask | None:
+        normalized_uids = tuple(
+            dict.fromkeys(str(uid) for uid in owner_uids if str(uid))
+        )
+        focused_getter = getattr(journal, "next_pending_batch_scan_task", None)
+        if focused_getter is not None:
+            focused = focused_getter(
+                now,
+                owner_uids=normalized_uids if owner_uids else None,
+            )
+            if focused is not None:
+                return focused
         preferred_lane = COMMENT_SCAN_LANE_CYCLE[
             self._lane_index % len(COMMENT_SCAN_LANE_CYCLE)
         ]
@@ -83,9 +94,6 @@ class CommentWorkScheduler:
             lane
             for lane in ("head", "reply", "reconcile")
             if lane != preferred_lane
-        )
-        normalized_uids = tuple(
-            dict.fromkeys(str(uid) for uid in owner_uids if str(uid))
         )
         for lane in lane_order:
             if not normalized_uids:

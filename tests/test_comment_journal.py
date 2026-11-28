@@ -1173,6 +1173,148 @@ class CommentJournalStatusTest(CommentJournalLifecycleTest):
         ).fetchone()[0]
         self.assertEqual(minute_rows, 1)
 
+    def test_batch_waits_for_reconcile_cursor_and_reply_tasks_but_not_idle_head(
+        self,
+    ) -> None:
+        self.journal.sync_resource_catalog(
+            "100", "测试账号", [video_resource(2003, published_at=90)], now=100
+        )
+        head = self.journal.next_due_scan_task(100, lane="head", owner_uid="100")
+        assert head is not None
+        # Single comment with no continuation cursor and no reply tasks is ready at once,
+        # even while initial reconcile (cursor == '') is also due.
+        self.journal.commit_scan_page(
+            task=head,
+            posts=[
+                BilibiliCommentPost(
+                    id="9001",
+                    author_uid="100",
+                    author_name="测试账号",
+                    text="单条评论秒发",
+                    created_at=101,
+                    is_reply=False,
+                    root_id="9001",
+                )
+            ],
+            root_states=[BilibiliRootReplyState("9001", 0, ())],
+            target_uids=["100"],
+            target_origins=["origin-a"],
+            now=101,
+            next_cursor="",
+            next_page_index=0,
+            next_sweep_at=281,
+        )
+        immediate = self.journal.next_ready_delivery_batch(
+            101, max_wait_seconds=180, active_owner_uids=["100"]
+        )
+        self.assertEqual([item.post.id for item in immediate], ["9001"])
+        self.journal.acknowledge_deliveries(
+            [item.delivery_id for item in immediate], 101
+        )
+
+        # Now reconcile starts walking pages (cursor='page-2') and discovers a comment on page 1.
+        reconcile = self.journal.next_due_scan_task(
+            102, lane="reconcile", owner_uid="100"
+        )
+        assert reconcile is not None
+        self.journal.commit_scan_page(
+            task=reconcile,
+            posts=[
+                BilibiliCommentPost(
+                    id="9010",
+                    author_uid="100",
+                    author_name="测试账号",
+                    text="第一页嵌回复",
+                    created_at=102,
+                    is_reply=False,
+                    root_id="9010",
+                )
+            ],
+            root_states=[BilibiliRootReplyState("9010", 0, ())],
+            target_uids=["100"],
+            target_origins=["origin-a"],
+            now=102,
+            next_cursor="page-2",
+            next_page_index=0,
+            next_sweep_at=102,
+        )
+        self.assertEqual(
+            self.journal.next_ready_delivery_batch(
+                160, max_wait_seconds=180, active_owner_uids=["100"]
+            ),
+            (),
+        )
+
+        # Page 2 finishes reconcile cursor='', but enqueues a reply task for root 9020.
+        reconcile_p2 = self.journal.next_pending_batch_scan_task(
+            160, owner_uids=["100"]
+        )
+        assert reconcile_p2 is not None
+        self.assertEqual(reconcile_p2.cursor, "page-2")
+        self.journal.commit_scan_page(
+            task=reconcile_p2,
+            posts=[
+                BilibiliCommentPost(
+                    id="9020",
+                    author_uid="200",
+                    author_name="路人",
+                    text="求翻牌",
+                    created_at=100,
+                    is_reply=False,
+                    root_id="9020",
+                    reply_count=1,
+                )
+            ],
+            root_states=[BilibiliRootReplyState("9020", 1, ())],
+            target_uids=["100"],
+            target_origins=["origin-a"],
+            now=160,
+            next_cursor="",
+            next_page_index=0,
+            next_sweep_at=21_760,
+        )
+        # Still held because root 9020's reply task is due.
+        self.assertEqual(
+            self.journal.next_ready_delivery_batch(
+                170, max_wait_seconds=180, active_owner_uids=["100"]
+            ),
+            (),
+        )
+
+        reply_task = self.journal.next_pending_batch_scan_task(
+            170, owner_uids=["100"]
+        )
+        assert reply_task is not None
+        self.assertEqual(reply_task.kind, "reply")
+        self.assertEqual(reply_task.root_rpid, "9020")
+        self.journal.commit_scan_page(
+            task=reply_task,
+            posts=[
+                BilibiliCommentPost(
+                    id="9021",
+                    author_uid="100",
+                    author_name="测试账号",
+                    text="🍰",
+                    created_at=105,
+                    is_reply=True,
+                    root_id="9020",
+                    parent_id="9020",
+                )
+            ],
+            target_uids=["100"],
+            target_origins=["origin-a"],
+            now=170,
+            next_cursor="",
+            next_page_index=0,
+            next_sweep_at=0,
+        )
+
+        # All in-progress scans on this lifecycle finished -> entire batch flushes at once.
+        merged = self.journal.next_ready_delivery_batch(
+            170, max_wait_seconds=180, active_owner_uids=["100"]
+        )
+        self.assertEqual([item.post.id for item in merged], ["9010", "9021"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -659,6 +659,8 @@ class CommentJournal:
         *,
         lane: str | None = None,
         owner_uid: str | None = None,
+        lifecycle_id: str | None = None,
+        in_progress_only: bool = False,
     ) -> CommentScanTask | None:
         filters = [
             "resource_lifecycle.retired_at = 0",
@@ -672,6 +674,13 @@ class CommentJournal:
         if owner_uid:
             filters.append("resource_lifecycle.owner_uid = ?")
             parameters.append(str(owner_uid))
+        if lifecycle_id:
+            filters.append("scan_task.lifecycle_id = ?")
+            parameters.append(str(lifecycle_id))
+        if in_progress_only:
+            filters.append(
+                "(scan_task.kind = 'reply' OR scan_task.cursor != '' OR scan_task.bootstrap_pending = 0)"
+            )
         where_sql = " AND ".join(filters)
         row = self._connection.execute(
             f"""
@@ -1715,16 +1724,83 @@ class CommentJournal:
             )
         return max(0, cursor.rowcount)
 
+    def next_pending_batch_scan_task(
+        self,
+        now: int,
+        *,
+        owner_uids: Sequence[str] | None = None,
+    ) -> CommentScanTask | None:
+        owner_clause = ""
+        owner_params: tuple[object, ...] = ()
+        if owner_uids is not None:
+            normalized_owners = tuple(
+                dict.fromkeys(str(uid) for uid in owner_uids if str(uid))
+            )
+            if not normalized_owners:
+                return None
+            placeholders = ",".join("?" for _ in normalized_owners)
+            owner_clause = f"AND resource_lifecycle.owner_uid IN ({placeholders})"
+            owner_params = normalized_owners
+        row = self._connection.execute(
+            f"""
+            SELECT comment_event.lifecycle_id
+            FROM event_delivery
+            JOIN comment_event USING(event_id)
+            JOIN resource_lifecycle
+              ON resource_lifecycle.lifecycle_id = comment_event.lifecycle_id
+            WHERE event_delivery.state = 'pending'
+              AND event_delivery.next_attempt_at <= ?
+              AND resource_lifecycle.retired_at = 0
+              {owner_clause}
+              AND EXISTS (
+                  SELECT 1 FROM scan_task
+                  WHERE scan_task.lifecycle_id = comment_event.lifecycle_id
+                    AND scan_task.task_state = 'scheduled'
+                    AND scan_task.next_attempt_at <= ?
+                    AND (
+                        scan_task.kind = 'reply'
+                        OR scan_task.cursor != ''
+                        OR scan_task.bootstrap_pending = 0
+                    )
+              )
+            ORDER BY event_delivery.next_attempt_at, event_delivery.delivery_id
+            LIMIT 1
+            """,
+            (int(now), *owner_params, int(now)),
+        ).fetchone()
+        if row is None:
+            return None
+        return self.next_due_scan_task(
+            now,
+            lifecycle_id=str(row["lifecycle_id"]),
+            in_progress_only=True,
+        )
+
     def next_ready_delivery_batch(
         self,
         now: int,
         *,
-        max_wait_seconds: int = 45,
+        max_wait_seconds: int = 180,
         max_items: int = 12,
+        active_owner_uids: Sequence[str] | None = None,
     ) -> tuple[PendingCommentDelivery, ...]:
         wait_cutoff = int(now) - max(0, int(max_wait_seconds))
+        owner_clause = ""
+        owner_params: tuple[object, ...] = ()
+        if active_owner_uids is not None:
+            normalized_owners = tuple(
+                dict.fromkeys(str(uid) for uid in active_owner_uids if str(uid))
+            )
+            if normalized_owners:
+                placeholders = ",".join("?" for _ in normalized_owners)
+                owner_clause = (
+                    f"AND resource_lifecycle.owner_uid IN ({placeholders})"
+                )
+                owner_params = normalized_owners
+            else:
+                owner_clause = "AND 0"
         head = self._connection.execute(
-            """
+            f"""
             SELECT
                 event_delivery.unified_msg_origin,
                 comment_event.lifecycle_id,
@@ -1734,22 +1810,30 @@ class CommentJournal:
             JOIN observed_comment
               ON observed_comment.lifecycle_id = comment_event.lifecycle_id
              AND observed_comment.rpid = comment_event.rpid
+            JOIN resource_lifecycle
+              ON resource_lifecycle.lifecycle_id = comment_event.lifecycle_id
             WHERE event_delivery.state = 'pending'
               AND event_delivery.next_attempt_at <= ?
               AND (
                   comment_event.captured_at <= ?
+                  OR resource_lifecycle.retired_at != 0
                   OR NOT EXISTS (
                       SELECT 1 FROM scan_task
                       WHERE scan_task.lifecycle_id = comment_event.lifecycle_id
                         AND scan_task.task_state = 'scheduled'
-                        AND scan_task.scan_lane IN ('head', 'reply')
                         AND scan_task.next_attempt_at <= ?
+                        AND (
+                            scan_task.kind = 'reply'
+                            OR scan_task.cursor != ''
+                            OR scan_task.bootstrap_pending = 0
+                        )
+                        {owner_clause}
                   )
               )
             ORDER BY event_delivery.next_attempt_at, event_delivery.delivery_id
             LIMIT 1
             """,
-            (int(now), wait_cutoff, int(now)),
+            (int(now), wait_cutoff, int(now), *owner_params),
         ).fetchone()
         if head is None:
             return ()

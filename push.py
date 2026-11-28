@@ -40,7 +40,7 @@ REPORT_INTERVAL_SECONDS = 600
 MAX_IMAGE_BYTES = 12_000_000
 MAX_IMAGE_SIDE = 1600
 IDLE_SECONDS = 30
-COMMENT_BATCH_MAX_WAIT_SECONDS = 45
+COMMENT_BATCH_MAX_WAIT_SECONDS = 180
 COMMENT_BATCH_MAX_ITEMS = 12
 COMMENT_SEND_GAP_SECONDS = 1.5
 
@@ -305,12 +305,17 @@ class PushFeature:
     async def _comment_unit(self, now: int) -> tuple[bool, bool]:
         journal = self.comment_journal
         scenes = self.comment_scenes()
+        uids = self.comment_uids()
         journal.cancel_ineligible_deliveries(scenes)
         if journal.cancel_expired_deliveries(now):
             return True, False
         journal.activate_reply_gaps(now)
         batch = journal.next_ready_delivery_batch(
-            now, max_wait_seconds=COMMENT_BATCH_MAX_WAIT_SECONDS, max_items=COMMENT_BATCH_MAX_ITEMS)
+            now,
+            max_wait_seconds=COMMENT_BATCH_MAX_WAIT_SECONDS,
+            max_items=COMMENT_BATCH_MAX_ITEMS,
+            active_owner_uids=uids,
+        )
         if batch:
             ids = [item.delivery_id for item in batch]
             notification, entries = merged_comment_notification(batch)
@@ -325,7 +330,6 @@ class PushFeature:
                 return True, False
             journal.acknowledge_deliveries(ids, now)
             return True, True
-        uids = self.comment_uids()
         task = self.comment_scheduler.next_task(journal, now, uids)
         if task is None:
             return False, False

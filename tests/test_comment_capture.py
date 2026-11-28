@@ -121,6 +121,67 @@ class CommentWorkSchedulerTest(unittest.TestCase):
             ["100", "200", "100", "200", "100", "200"],
         )
 
+    def test_scheduler_focuses_lifecycle_with_pending_deliveries_first(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            journal = CommentJournal(Path(temp_dir) / "comments.sqlite3")
+            try:
+                journal.sync_resource_catalog(
+                    "100", "心宜", [video_resource(2001, published_at=90)], now=100
+                )
+                other = video_resource(3001, published_at=90)
+                other = type(other)(
+                    **{**other.__dict__, "owner_uid": "200", "owner_name": "乃琳"}
+                )
+                journal.sync_resource_catalog("200", "乃琳", [other], now=100)
+
+                reconcile = journal.next_due_scan_task(
+                    100, lane="reconcile", owner_uid="100"
+                )
+                assert reconcile is not None
+                journal.commit_scan_page(
+                    task=reconcile,
+                    posts=[comment_post("9001", 101)],
+                    root_states=[BilibiliRootReplyState("9001", 1, ())],
+                    target_uids=["100", "200"],
+                    target_origins=["origin-a"],
+                    now=101,
+                    next_cursor="page-2",
+                    next_page_index=0,
+                    next_sweep_at=101,
+                )
+
+                scheduler = CommentWorkScheduler()
+                picked = []
+                for _ in range(3):
+                    task = scheduler.next_task(journal, 101, ["200", "100"])
+                    assert task is not None
+                    picked.append((task.owner_uid, task.kind, task.scan_lane, task.cursor))
+                    journal.commit_scan_page(
+                        task=task,
+                        posts=[],
+                        target_uids=["100", "200"],
+                        target_origins=["origin-a"],
+                        now=101,
+                        next_cursor="",
+                        next_page_index=0,
+                        next_sweep_at=200 if task.kind == "primary" else 0,
+                    )
+
+                self.assertEqual(
+                    picked,
+                    [
+                        ("100", "primary", "reconcile", "page-2"),
+                        ("100", "reply", "reply", ""),
+                        ("100", "primary", "head", ""),
+                    ],
+                )
+                # Once owner 100's dynamic finishes its due scans, other owners run.
+                next_other = scheduler.next_task(journal, 101, ["200", "100"])
+                assert next_other is not None
+                self.assertEqual(next_other.owner_uid, "200")
+            finally:
+                journal.close()
+
 
 class CommentCaptureCoordinatorTest(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self) -> None:
