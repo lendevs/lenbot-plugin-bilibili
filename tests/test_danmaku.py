@@ -3,19 +3,26 @@ import json
 import sys
 import unittest
 import zlib
-from pathlib import Path
-from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace as NS
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from zoneinfo import ZoneInfo
+
 import tomllib
+from bilibili_plugin import danmaku as dm
+from bilibili_plugin.danmaku import (
+    Batcher,
+    Danmaku,
+    owner_message,
+    packet,
+    packets,
+    scope_for,
+)
+from bilibili_plugin.live_protocol import Subscription
 from len_bot.plugin import Mention, Text
 
-from bilibili_plugin import danmaku as dm
-from bilibili_plugin.live_protocol import Subscription
-from bilibili_plugin.danmaku import Batcher, Danmaku, owner_message, packet, packets, scope_for
-
-ROOM = dict(uid=101, room_id=202, name="测试主播", scenes=["onebot:group:10001"])
+ROOM = {"uid": 101, "room_id": 202, "name": "测试主播", "scenes": ["onebot:group:10001"]}
 TZ = ZoneInfo("Asia/Shanghai")
 MIDNIGHT = datetime(2026, 12, 26, tzinfo=TZ).timestamp()
 
@@ -104,7 +111,7 @@ class Fixture:
         f.sample = self.sample
         f.report = lambda where, error: self.errors.append((where, str(error)))
         f._init_danmaku(self)
-        self.config = dict(account_read_enabled=True, account_uid=80, sessdata="fake", buvid3="")
+        self.config = {"account_read_enabled": True, "account_uid": 80, "sessdata": "fake", "buvid3": ""}
 
     async def sample(self, item):
         return self.current
@@ -271,6 +278,39 @@ class IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn(Mention("all"), fallback)
                 await asyncio.sleep(0)
                 self.assertTrue(fx.parts_sent.empty())
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    async def test_first_mention_does_not_retry_after_target_or_login_is_revoked(self):
+        for revoked in ("target", "login", "switch"):
+            with self.subTest(revoked=revoked):
+                await self._check_revoked_mention(revoked)
+
+    async def _check_revoked_mention(self, revoked):
+        fx = Fixture()
+        fx.item = Subscription(**{**fx.item.model_dump(), "danmaku_first_at_all": True})
+        fx.feature.rooms = [fx.item]
+        reported = asyncio.Event()
+        fx.feature.report = lambda *_: reported.set()
+
+        async def revoke(scene, parts):
+            if revoked == "target":
+                fx.scenes = ()
+            elif revoked == "switch":
+                fx.config["account_uid"] += 1
+            else:
+                fx.config["account_read_enabled"] = False
+            return NS(status="failed")
+
+        fx.send_parts = AsyncMock(side_effect=revoke)
+        with patch.object(dm, "room_events", fx.listen):
+            task = fx.run_room()
+            try:
+                fx.offer("test", "first")
+                await asyncio.wait_for(reported.wait(), 1)
+                fx.send_parts.assert_awaited_once()
+                self.assertEqual(fx.send_parts.await_args.args[1][0], Mention("all"))
             finally:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
